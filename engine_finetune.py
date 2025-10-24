@@ -23,6 +23,27 @@ import util.lr_sched as lr_sched
 from torch.utils.tensorboard import SummaryWriter
 import torch.nn.functional as F
 
+#--------修改特征损失从MSE到STM--------
+# --- STM 辅助函数（顶格放置） ---
+@torch.no_grad()
+def _flatten_for_similarity(x: torch.Tensor) -> torch.Tensor:
+    """将任意形状特征统一为 (B, D)；假定 batch 在第 0 维。"""
+    if x.dim() >= 2:
+        return x.reshape(x.shape[0], -1).contiguous()
+    # 极少数情况（1D），也转为 (B, D)
+    return x.unsqueeze(0).contiguous()
+
+@torch.no_grad()
+def _sim_matrix_normed(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """
+    A = (normalize(R(f))) @ (normalize(R(f)))^T
+    先对每个样本的特征做去均值 + L2 归一化，避免数值暴涨。
+    返回 (B, B)
+    """
+    z = _flatten_for_similarity(x).float()             # (B, D)
+    z = z - z.mean(dim=1, keepdim=True)                # 去均值
+    z = F.normalize(z, dim=1, eps=eps)                 # L2 归一化（数值更稳）
+    return z @ z.transpose(0, 1)                       # (B, B)
 
 # 修改 train_one_epoch 的函数定义
 def train_one_epoch(
@@ -156,7 +177,9 @@ def train_one_epoch(
               
 
               
-              feat_loss = 0.0#累计所有指定层的特征蒸馏损失
+              feat_loss = 0.0
+              pairs_count = 0   # 记录层对数量
+
               #遍历需要蒸馏的层
               for name in (feat_layers or []):
                 #取出对应的中间层特征
@@ -174,8 +197,7 @@ def train_one_epoch(
                     s = proj_heads_2d[name](s)  # (B,Ct,H,W)学生通道数映射到助教通道数
                   if s.shape[2:] != t.shape[2:]:
                     t = F.adaptive_avg_pool2d(t, output_size=s.shape[2:])#空间H，W对齐，助教空间大小调整到学生的
-                  s_vec = s.mean(dim=(2, 3))     # (B,C)
-                  t_vec = t.mean(dim=(2, 3))     # (B,C)
+                  
                 #  如果有一方不是单纯的4D，统一到 (B,N,C)
                 elif s.dim() in (3,4,5) or t.dim() in (3,4,5):
                   #把特征 s 统一成 (B, N, C) 的 token 视角
@@ -188,21 +210,37 @@ def train_one_epoch(
                   #通道C对齐
                   if (proj_heads_1d is not None) and (name in proj_heads_1d):
                       s = proj_heads_1d[name](s)  # (B, Nt, Ct)
-                  # 按 token 取均值得到 (B,C) 再算损失（也可改为逐 token MSE）
-                  s_vec = s.mean(dim=1)          # (B, Ct)
-                  t_vec = t.mean(dim=1)          # (B, Ct)
-
-
                 else:
             # 其他维度形状不支持，跳过该层
                  continue
 
-        # 3) 通道交集C上计算均方误差
-        #知识蒸馏过程中，使用均方误差来衡量学生模型与助教模型在某一层中间特征上的差异，并把这个差异作为损失项加入训练。
-                C = min(s_vec.shape[1], t_vec.shape[1])
-                feat_loss = feat_loss + F.mse_loss(s_vec[:, :C], t_vec[:, :C], reduction='mean')
+        # === STM score for one time step (T=1) ===
+        # 此时 s / t 已完成前面的尺寸对齐（你的 2D/1D 情况处理），直接构造相似矩阵
+                # 对齐 batch 维，避免 A_s (16,16) VS A_t (1,1) 的广播
+                B = min(s.shape[0], t.shape[0])
+                if s.shape[0] != t.shape[0]:
+        # 建议只裁剪到共同的前 B 个样本（也可开启 drop_last=True 从根源避免）
+                  s = s[:B]
+                  t = t[:B]
 
-    # 4) 并入总损失
+    # 构造相似矩阵（归一化版，更稳定）
+                A_s = _sim_matrix_normed(s)  # (B, B)
+                A_t = _sim_matrix_normed(t)  # (B, B)
+
+    # 再保险：若仍不一致（极少见），裁剪一致后再 MSE
+                if A_s.shape != A_t.shape:
+                 B2 = min(A_s.shape[0], A_t.shape[0])
+                 A_s = A_s[:B2, :B2]
+                 A_t = A_t[:B2, :B2]
+
+    # STM 的 MSE（T=1）
+                pair_loss = F.mse_loss(A_s, A_t, reduction='mean')  # MSE(A_s^t, A_a_l)
+                feat_loss += pair_loss
+                pairs_count += 1
+              # 在计算完所有层对后做平均：|C^t| = 3（若实际少于3个可更稳健）
+              if pairs_count > 0:
+                 feat_loss = feat_loss / float(pairs_count)
+        # 4) 并入总损失
               loss = loss + feat_kd_w * feat_loss#feat_kd_w是蒸馏损失的权重
 # ====== END Feature-level KD ======
 
